@@ -41,6 +41,7 @@ class FailingSMTP(FakeSMTP):
 
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
+        FakeSMTP.messages=[]
         self.tmp=tempfile.TemporaryDirectory()
         self.old_db,self.old_files=app.DB,app.FILES
         app.DB=Path(self.tmp.name)/'archive.db'
@@ -59,6 +60,7 @@ class WorkflowTests(unittest.TestCase):
         r=self.client.post('/api/documents/pdf',data={'employee_id':'DEMO001','type':'warning','subject':'Test warning'},files={'file':('letter.pdf',pdf,'application/pdf')})
         self.assertEqual(r.status_code,200,r.text)
         id=r.json()['id']
+        self.assertEqual(self.client.get(f'/api/documents/{id}/preview').content,pdf)
         r=self.client.post(f'/api/documents/{id}/attachments',files={'file':('proof.pdf',pdf,'application/pdf')})
         self.assertEqual(r.status_code,200,r.text)
         self.assertEqual(self.client.post(f'/api/documents/{id}/approve').status_code,200)
@@ -82,7 +84,15 @@ class WorkflowTests(unittest.TestCase):
     def test_smtp_failure_is_recorded(self):
         r=self.client.post('/api/documents',data={'employee_id':'DEMO002','type':'other','subject':'Synthetic','body':'Test only'})
         id=r.json()['id']
+        detail=self.client.get(f'/api/documents/{id}/detail')
+        self.assertEqual(detail.status_code,200)
+        self.assertEqual(detail.json()['body'],'Test only')
+        preview=self.client.get(f'/api/documents/{id}/preview')
+        self.assertEqual(preview.status_code,200)
+        self.assertTrue(preview.content.startswith(b'%PDF'))
+        draft_hash=self.client.get('/api/documents').json()[0]['sha256']
         self.assertEqual(self.client.post(f'/api/documents/{id}/approve').status_code,200)
+        self.assertEqual(self.client.get('/api/documents').json()[0]['sha256'],draft_hash)
         with app.db() as c:
             c.execute('UPDATE documents SET recipient=?,cc=? WHERE id=?',('employee@test.example','manager@test.example',id))
         with patch.dict(os.environ,{'SMTP_HOST':'smtp.test','HR_FROM_EMAIL':'hr@test.example'}),patch.object(app.smtplib,'SMTP',FailingSMTP):
@@ -159,6 +169,53 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotIn('synthetic-private-token',raw)
             self.assertEqual(app.settings(c)['SAP_API_TOKEN'],'synthetic-private-token')
         self.assertTrue(self.client.get('/api/audit/verify').json()['valid'])
+
+    def test_complete_synthetic_issuance_from_sap_to_delivery(self):
+        import hashlib,hmac
+        employee={'id':'SAP-TEST-7','name':'Synthetic Employee','designation':'Engineer','department':'Operations','project':'Test Site','status':'Active','email':'employee@example.test','manager_name':'Test Manager','manager_email':'manager@example.test'}
+        mapping={k:k for k in employee}
+        settings={'SAP_ODATA_SERVICE_ROOT':'https://sap.example.test/sap/opu/odata/sap/ZHR_SRV/','SAP_ODATA_ENTITY_SET':'EmployeeSet','SAP_ODATA_FIELD_MAP':json.dumps(mapping),'SAP_AUTH_MODE':'bearer','SAP_API_TOKEN':'synthetic-token','SMTP_HOST':'smtp.example.test','SMTP_PORT':'587','SMTP_USER':'hr-user','SMTP_PASSWORD':'synthetic-mail-password','SMTP_STARTTLS':'true','HR_FROM_EMAIL':'hr@example.test','EMAIL_EVENT_SECRET':'synthetic-event-secret-over-24-characters'}
+        self.assertEqual(self.client.post('/api/settings',json=settings).status_code,200)
+        with patch.object(app,'fetch_employees',return_value=[employee]) as fetch:
+            r=self.client.post('/api/sap/sync')
+            self.assertEqual(r.status_code,200,r.text)
+            self.assertEqual(r.json()['synchronized'],1)
+            self.assertEqual(fetch.call_args.kwargs['config']['SAP_API_TOKEN'],'synthetic-token')
+        r=self.client.post('/api/documents',data={'employee_id':employee['id'],'type':'warning','subject':'Synthetic warning','body':'Test correspondence only.'})
+        self.assertEqual(r.status_code,200,r.text)
+        doc=r.json();id=doc['id']
+        self.assertEqual(self.client.post(f'/api/documents/{id}/approve').status_code,200)
+        with patch.object(app.smtplib,'SMTP',FakeSMTP):
+            r=self.client.post(f'/api/documents/{id}/send')
+        self.assertEqual(r.status_code,200,r.text)
+        self.assertEqual(len(FakeSMTP.messages),1)
+        msg=FakeSMTP.messages[0]
+        self.assertEqual(msg['To'],employee['email'])
+        self.assertEqual(msg['Cc'],employee['manager_email'])
+        self.assertEqual(msg['From'],'hr@example.test')
+        self.assertEqual(len(list(msg.iter_attachments())),1)
+        event=json.dumps({'reference':doc['ref'],'status':'delivered','event_id':'test-event'}).encode()
+        signature=hmac.new(settings['EMAIL_EVENT_SECRET'].encode(),event,hashlib.sha256).hexdigest()
+        self.assertEqual(self.client.post('/api/email-events',content=event,headers={'X-HR-Signature':signature}).status_code,200)
+        archived=self.client.get('/api/documents').json()[0]
+        self.assertEqual(archived['status'],'delivered')
+        pdf=self.client.get(f'/api/documents/{id}/download')
+        self.assertEqual(pdf.status_code,200)
+        self.assertEqual(hashlib.sha256(pdf.content).hexdigest(),archived['sha256'])
+        self.assertIn(doc['ref'],self.client.get('/api/reports/correspondence.csv').text)
+        self.assertTrue(self.client.get('/api/audit/verify').json()['valid'])
+
+    def test_archive_integrity_and_audit_write_protection(self):
+        r=self.client.post('/api/documents',data={'employee_id':'DEMO001','type':'other','subject':'Integrity check','body':'Synthetic text'})
+        id=r.json()['id']
+        self.assertEqual(self.client.post(f'/api/documents/{id}/approve').status_code,200)
+        with app.db() as c:
+            path=Path(c.execute('SELECT pdf_path FROM documents WHERE id=?',(id,)).fetchone()[0])
+            audit_id=c.execute('SELECT id FROM audit ORDER BY id LIMIT 1').fetchone()[0]
+        path.write_bytes(path.read_bytes()+b'changed')
+        self.assertEqual(self.client.get(f'/api/documents/{id}/download').status_code,409)
+        with self.assertRaises(Exception):
+            with app.db() as c: c.execute('DELETE FROM audit WHERE id=?',(audit_id,))
 
 
 if __name__=='__main__': unittest.main()

@@ -256,7 +256,11 @@ def create(req: Request, employee_id: str=Form(), type: str=Form(), subject: str
         if any(ord(ch)>255 for ch in body+subject): raise HTTPException(400,'PDF generation currently supports Latin characters only; upload an approved bilingual PDF instead')
         ref='HR-'+datetime.now(timezone.utc).strftime('%Y%m%d')+'-'+secrets.token_hex(4).upper()
         cur=c.execute('INSERT INTO documents(ref,employee_id,employee_snapshot,type,subject,body,status,origin,created_by,created_at,recipient,cc) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(ref,employee_id,json.dumps(dict(e),ensure_ascii=False),type,subject.strip(),body.strip(),'draft','generated',u['id'],now(),e['email'],e['manager_email']))
-        audit(c,u['id'],'draft_created',cur.lastrowid,{'ref':ref})
+        d=c.execute('SELECT * FROM documents WHERE id=?',(cur.lastrowid,)).fetchone()
+        content=pdf_bytes(d,e);path=FILES/f'{ref}.pdf';path.write_bytes(content)
+        digest=hashlib.sha256(content).hexdigest()
+        c.execute('UPDATE documents SET pdf_path=?,sha256=? WHERE id=?',(str(path),digest,cur.lastrowid))
+        audit(c,u['id'],'draft_created',cur.lastrowid,{'ref':ref,'sha256':digest})
         return {'id':cur.lastrowid,'ref':ref}
 
 @app.post('/api/documents/pdf')
@@ -288,7 +292,7 @@ def approve(id: int,req: Request):
         if d['status']!='draft' or d['origin'] not in ('generated','approved_pdf'): raise HTTPException(409,'Document is not an approvable draft')
         e=scoped_employee(c,u,d['employee_id'])
         if not e['email'] or not e['manager_email']: raise HTTPException(400,'SAP employee and manager emails required')
-        if d['origin']=='approved_pdf':
+        if d['pdf_path']:
             path=Path(d['pdf_path']);content=path.read_bytes()
             digest=hashlib.sha256(content).hexdigest()
             if digest!=d['sha256']: raise HTTPException(409,'PDF changed since upload')
@@ -298,6 +302,30 @@ def approve(id: int,req: Request):
         c.execute('UPDATE documents SET status=?,approved_by=?,approved_at=?,pdf_path=?,sha256=? WHERE id=?',('approved',u['id'],now(),str(path),digest,id))
         audit(c,u['id'],'approved',id,{'sha256':digest,'recipient':e['email'],'cc':e['manager_email']})
         return {'status':'approved','sha256':digest}
+
+@app.get('/api/documents/{id}/detail')
+def document_detail(id: int,req: Request):
+    with db() as c:
+        u=current(req,c)
+        d=c.execute('SELECT * FROM documents WHERE id=?',(id,)).fetchone()
+        if not d: raise HTTPException(404,'Document not found')
+        scoped_document(c,u,d)
+        audit(c,u['id'],'document_viewed',id)
+        return {k:d[k] for k in ('id','ref','employee_id','type','subject','body','status','origin','created_at','approved_at','sent_at','recipient','cc','sha256','version')}
+
+@app.get('/api/documents/{id}/preview')
+def document_preview(id: int,req: Request):
+    with db() as c:
+        u=current(req,c)
+        d=c.execute('SELECT * FROM documents WHERE id=?',(id,)).fetchone()
+        if not d or not d['pdf_path']: raise HTTPException(404,'PDF not found')
+        scoped_document(c,u,d)
+        path=Path(d['pdf_path'])
+        content=path.read_bytes()
+        if path.suffix.lower()!='.pdf' or hashlib.sha256(content).hexdigest()!=d['sha256']:
+            raise HTTPException(409,'PDF integrity check failed')
+        audit(c,u['id'],'pdf_previewed',id)
+        return Response(content,media_type='application/pdf',headers={'Content-Disposition':f'inline; filename="{d["ref"]}.pdf"','Cache-Control':'no-store'})
 
 @app.post('/api/documents/{id}/send')
 def send(id: int,req: Request):
