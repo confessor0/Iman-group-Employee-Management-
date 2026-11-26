@@ -9,6 +9,7 @@ import secrets
 import smtplib
 import sqlite3
 from contextlib import contextmanager
+from urllib.parse import urlsplit
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from pathlib import Path
@@ -178,8 +179,9 @@ init()
 async def same_origin_mutations(req: Request, call_next):
     if req.method in ('POST','PUT','PATCH','DELETE'):
         origin = req.headers.get('origin')
-        expected = str(req.base_url).rstrip('/')
-        if origin and origin.rstrip('/') != expected:
+        expected_scheme = 'https' if os.getenv('COOKIE_SECURE','false').lower() == 'true' else req.url.scheme
+        parsed = urlsplit(origin) if origin else None
+        if parsed and (parsed.scheme != expected_scheme or parsed.netloc != req.headers.get('host')):
             return Response('Cross-origin request rejected',status_code=403)
     return await call_next(req)
 

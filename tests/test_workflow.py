@@ -139,6 +139,15 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.client.get('/api/me').status_code,401)
         self.assertEqual(self.client.post('/api/login',data={'email':os.environ['ADMIN_EMAIL'],'password':'new-password-456'}).status_code,200)
 
+    def test_https_browser_origin_behind_proxy(self):
+        with patch.dict(os.environ,{'COOKIE_SECURE':'true'}):
+            browser=TestClient(app.app,base_url='https://hr.example.test')
+            headers={'Origin':'https://hr.example.test'}
+            r=browser.post('/api/login',data={'email':os.environ['ADMIN_EMAIL'],'password':os.environ['ADMIN_PASSWORD']},headers=headers)
+            self.assertEqual(r.status_code,200,r.text)
+            self.assertEqual(browser.get('/api/me').status_code,200)
+            self.assertEqual(browser.post('/api/logout',headers={'Origin':'https://other.example.test'}).status_code,403)
+
     def test_admin_settings_are_masked_and_encrypted(self):
         values={'SAP_ODATA_SERVICE_ROOT':'https://sap.example.com/sap/opu/odata/sap/ZHR_SRV/','SAP_ODATA_ENTITY_SET':'EmployeeSet','SAP_ODATA_FIELD_MAP':json.dumps({k:k for k in ('id','name','designation','department','project','status','email','manager_name','manager_email')}),'SAP_AUTH_MODE':'bearer','SAP_API_TOKEN':'synthetic-private-token'}
         r=self.client.post('/api/settings',json=values)
