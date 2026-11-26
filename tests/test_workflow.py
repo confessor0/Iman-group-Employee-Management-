@@ -110,10 +110,34 @@ class WorkflowTests(unittest.TestCase):
         key='event-secret-longer-than-24-characters'
         sig=hmac.new(key.encode(),payload,hashlib.sha256).hexdigest()
         with patch.dict(os.environ,{'EMAIL_EVENT_SECRET':key}):
+            self.assertEqual(self.client.post('/api/email-events',content=payload,headers={'X-HR-Signature':'bad'}).status_code,401)
             r=self.client.post('/api/email-events',content=payload,headers={'X-HR-Signature':sig})
         self.assertEqual(r.status_code,200,r.text)
         self.assertEqual(self.client.get('/api/reports/correspondence.csv').status_code,200)
         self.assertTrue(self.client.get('/api/audit/verify').json()['valid'])
+
+    def test_historical_upload_is_not_sent_and_project_scope_uses_snapshot(self):
+        from reportlab.pdfgen.canvas import Canvas
+        buffer=io.BytesIO();page=Canvas(buffer);page.drawString(50,750,'Historical test');page.save()
+        r=self.client.post('/api/upload',data={'employee_id':'DEMO001','type':'warning'},files={'file':('old-letter.pdf',buffer.getvalue(),'application/pdf')})
+        self.assertEqual(r.status_code,200,r.text)
+        id=r.json()['id']
+        self.assertEqual(self.client.post(f'/api/documents/{id}/send').status_code,409)
+        self.client.post('/api/users',data={'email':'project@test.invalid','name':'Project viewer','role':'project_management','project':'North Site','password':'project-password-123'})
+        viewer=TestClient(app.app)
+        self.assertEqual(viewer.post('/api/login',data={'email':'project@test.invalid','password':'project-password-123'}).status_code,200)
+        self.assertEqual(len(viewer.get('/api/documents').json()),1)
+        with app.db() as c: c.execute('UPDATE employees SET project=? WHERE id=?',('Changed Site','DEMO001'))
+        self.assertEqual(len(viewer.get('/api/documents').json()),1)
+        self.assertEqual(viewer.get(f'/api/documents/{id}/download').status_code,200)
+        self.assertEqual(len(viewer.get('/api/employees').json()),0)
+        self.assertTrue(self.client.get('/api/audit/verify').json()['valid'])
+
+    def test_password_change_invalidates_session(self):
+        r=self.client.post('/api/me/password',data={'current_password':os.environ['ADMIN_PASSWORD'],'new_password':'new-password-456'})
+        self.assertEqual(r.status_code,200,r.text)
+        self.assertEqual(self.client.get('/api/me').status_code,401)
+        self.assertEqual(self.client.post('/api/login',data={'email':os.environ['ADMIN_EMAIL'],'password':'new-password-456'}).status_code,200)
 
     def test_admin_settings_are_masked_and_encrypted(self):
         values={'SAP_ODATA_SERVICE_ROOT':'https://sap.example.com/sap/opu/odata/sap/ZHR_SRV/','SAP_ODATA_ENTITY_SET':'EmployeeSet','SAP_ODATA_FIELD_MAP':json.dumps({k:k for k in ('id','name','designation','department','project','status','email','manager_name','manager_email')}),'SAP_AUTH_MODE':'bearer','SAP_API_TOKEN':'synthetic-private-token'}

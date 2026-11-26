@@ -33,7 +33,7 @@ Roles include super administrator, HR manager, HR executive, project management,
 - The supplied Word forms are preserved and downloadable, but exact in-app Word rendering and Arabic text composition are not implemented. Use the approved-PDF route for these bilingual forms. Legal/HR must review each completed letter and its factual basis.
 - SAP QA access, a company SMTP account, and the actual provider delivery-event mapping have not been supplied or tested. The adapter is implemented against an OData V2 contract and tested with synthetic responses.
 - SQLite triggers block ordinary audit edits/deletes and HMAC chaining detects changes, but a host/database administrator can still alter storage. A legally durable installation needs immutable offsite copies, independent audit export, backup restore drills, retention policy, key custody, and security review.
-- A Dockerfile and Railway configuration are included. Railway needs a dedicated project and persistent volume mounted at `/data`. Production sizing, monitoring, scheduled offsite backups, rate limiting, and identity-provider integration remain environment-specific work.
+- A Dockerfile is included. Railway needs a dedicated project and persistent volume mounted at `/data`. Production sizing, monitoring, scheduled offsite backups, rate limiting, and identity-provider integration remain environment-specific work.
 
 ## Railway deployment
 
