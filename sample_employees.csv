@@ -1,0 +1,4 @@
+id,name,designation,department,project,status,email,manager_name,manager_email
+DEMO001,Amina Rahman,Site Engineer,Engineering,North Site,Active,amina@example.invalid,Project Manager,manager@example.invalid
+DEMO002,Omar Saleh,Supervisor,Operations,Central Site,Active,omar@example.invalid,Project Manager,manager@example.invalid
+DEMO003,Lina Farouk,Coordinator,Human Resources,Head Office,Active,lina@example.invalid,HR Manager,manager@example.invalid

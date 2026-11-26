@@ -1,0 +1,131 @@
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+os.environ.setdefault('APP_SECRET','test-only-secret-with-more-than-24-characters')
+os.environ.setdefault('ADMIN_EMAIL','admin@test.invalid')
+os.environ.setdefault('ADMIN_PASSWORD','test-password-123')
+os.environ.setdefault('DEMO_MODE','true')
+
+from fastapi.testclient import TestClient
+import app
+from sap_adapter import fetch_employees
+
+
+class FakeResponse:
+    def __init__(self, payload):
+        self.data=json.dumps(payload).encode()
+        self.headers={'Content-Length':str(len(self.data))}
+    def __enter__(self): return self
+    def __exit__(self,*args): pass
+    def read(self,n): return self.data[:n]
+
+
+class FakeSMTP:
+    messages=[]
+    def __init__(self,*args,**kwargs): pass
+    def __enter__(self): return self
+    def __exit__(self,*args): pass
+    def starttls(self): pass
+    def login(self,*args): pass
+    def send_message(self,msg): self.messages.append(msg)
+
+
+class FailingSMTP(FakeSMTP):
+    def send_message(self,msg): raise OSError('synthetic transport failure')
+
+
+class WorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.old_db,self.old_files=app.DB,app.FILES
+        app.DB=Path(self.tmp.name)/'archive.db'
+        app.FILES=Path(self.tmp.name)/'files';app.FILES.mkdir()
+        app.init()
+        self.client=TestClient(app.app)
+        self.assertEqual(self.client.post('/api/login',data={'email':os.environ['ADMIN_EMAIL'],'password':os.environ['ADMIN_PASSWORD']}).status_code,200)
+
+    def tearDown(self):
+        app.DB,app.FILES=self.old_db,self.old_files
+        self.tmp.cleanup()
+
+    def test_pdf_issuance_attachment_and_email(self):
+        from reportlab.pdfgen.canvas import Canvas
+        buffer=io.BytesIO();page=Canvas(buffer);page.drawString(50,750,'Synthetic test letter');page.save();pdf=buffer.getvalue()
+        r=self.client.post('/api/documents/pdf',data={'employee_id':'DEMO001','type':'warning','subject':'Test warning'},files={'file':('letter.pdf',pdf,'application/pdf')})
+        self.assertEqual(r.status_code,200,r.text)
+        id=r.json()['id']
+        r=self.client.post(f'/api/documents/{id}/attachments',files={'file':('proof.pdf',pdf,'application/pdf')})
+        self.assertEqual(r.status_code,200,r.text)
+        self.assertEqual(self.client.post(f'/api/documents/{id}/approve').status_code,200)
+        self.assertEqual(self.client.get(f'/api/documents/{id}/download').content,pdf)
+        with patch.dict(os.environ,{'SMTP_HOST':'smtp.test','HR_FROM_EMAIL':'hr@test.invalid'}),patch.object(app.smtplib,'SMTP',FakeSMTP):
+            # Sample .invalid addresses must never be sent.
+            self.assertEqual(self.client.post(f'/api/documents/{id}/send').status_code,400)
+            with app.db() as c:
+                c.execute('UPDATE employees SET email=?,manager_email=? WHERE id=?',('person@test.example','manager@test.example','DEMO001'))
+                c.execute('UPDATE documents SET recipient=?,cc=? WHERE id=?',('person@test.example','manager@test.example',id))
+            self.assertEqual(self.client.post(f'/api/documents/{id}/send').status_code,200)
+            self.assertEqual(self.client.post(f'/api/documents/{id}/send').status_code,409)
+        self.assertEqual(len(FakeSMTP.messages),1)
+        with app.db() as c:
+            c.execute('UPDATE employees SET name=?,project=? WHERE id=?',('Changed in SAP','New Project','DEMO001'))
+        archived=self.client.get('/api/documents').json()[0]
+        self.assertEqual(archived['employee_name'],'Amina Rahman')
+        self.assertEqual(archived['project'],'North Site')
+        self.assertEqual(self.client.get('/api/audit/verify').json(),{'valid':True})
+
+    def test_smtp_failure_is_recorded(self):
+        r=self.client.post('/api/documents',data={'employee_id':'DEMO002','type':'other','subject':'Synthetic','body':'Test only'})
+        id=r.json()['id']
+        self.assertEqual(self.client.post(f'/api/documents/{id}/approve').status_code,200)
+        with app.db() as c:
+            c.execute('UPDATE documents SET recipient=?,cc=? WHERE id=?',('employee@test.example','manager@test.example',id))
+        with patch.dict(os.environ,{'SMTP_HOST':'smtp.test','HR_FROM_EMAIL':'hr@test.example'}),patch.object(app.smtplib,'SMTP',FailingSMTP):
+            self.assertEqual(self.client.post(f'/api/documents/{id}/send').status_code,502)
+        self.assertEqual(self.client.get('/api/documents').json()[0]['status'],'failed')
+        self.assertTrue(self.client.get('/api/audit/verify').json()['valid'])
+
+    def test_sap_odata_paging(self):
+        mapping={k:k for k in ('id','name','designation','department','project','status','email','manager_name','manager_email')}
+        row={'id':'1','name':'Test','designation':'Engineer','department':'HR','project':'P','status':'Active','email':'e@example.com','manager_name':'M','manager_email':'m@example.com'}
+        calls=[]
+        def opener(req,timeout):
+            calls.append(req.full_url)
+            if len(calls)==1: return FakeResponse({'d':{'results':[row],'__next':'https://sap.example.com/sap/opu/odata/sap/ZHR_SRV/EmployeeSet?$skiptoken=next'}})
+            return FakeResponse({'d':{'results':[]}})
+        with patch.dict(os.environ,{'SAP_ODATA_SERVICE_ROOT':'https://sap.example.com/sap/opu/odata/sap/ZHR_SRV/','SAP_ODATA_ENTITY_SET':'EmployeeSet','SAP_ODATA_FIELD_MAP':json.dumps(mapping),'SAP_AUTH_MODE':'bearer','SAP_API_TOKEN':'test'}):
+            self.assertEqual(fetch_employees(opener),[row])
+            self.assertEqual(len(calls),2)
+
+    def test_signed_delivery_event_and_report(self):
+        import hashlib,hmac
+        with app.db() as c:
+            c.execute('INSERT INTO documents(ref,employee_id,type,subject,body,status,origin,created_by,created_at,sent_at) VALUES(?,?,?,?,?,?,?,?,?,?)',('HR-TEST','DEMO001','warning','Test','','sent','approved_pdf',1,app.now(),app.now()))
+        payload=json.dumps({'reference':'HR-TEST','status':'delivered','event_id':'evt-1'}).encode()
+        key='event-secret-longer-than-24-characters'
+        sig=hmac.new(key.encode(),payload,hashlib.sha256).hexdigest()
+        with patch.dict(os.environ,{'EMAIL_EVENT_SECRET':key}):
+            r=self.client.post('/api/email-events',content=payload,headers={'X-HR-Signature':sig})
+        self.assertEqual(r.status_code,200,r.text)
+        self.assertEqual(self.client.get('/api/reports/correspondence.csv').status_code,200)
+        self.assertTrue(self.client.get('/api/audit/verify').json()['valid'])
+
+    def test_admin_settings_are_masked_and_encrypted(self):
+        values={'SAP_ODATA_SERVICE_ROOT':'https://sap.example.com/sap/opu/odata/sap/ZHR_SRV/','SAP_ODATA_ENTITY_SET':'EmployeeSet','SAP_ODATA_FIELD_MAP':json.dumps({k:k for k in ('id','name','designation','department','project','status','email','manager_name','manager_email')}),'SAP_AUTH_MODE':'bearer','SAP_API_TOKEN':'synthetic-private-token'}
+        r=self.client.post('/api/settings',json=values)
+        self.assertEqual(r.status_code,200,r.text)
+        visible=self.client.get('/api/settings').json()
+        self.assertEqual(visible['SAP_API_TOKEN'],{'configured':True})
+        with app.db() as c:
+            raw=c.execute('SELECT value FROM integration_settings WHERE key=?',('SAP_API_TOKEN',)).fetchone()[0]
+            self.assertNotIn('synthetic-private-token',raw)
+            self.assertEqual(app.settings(c)['SAP_API_TOKEN'],'synthetic-private-token')
+        self.assertTrue(self.client.get('/api/audit/verify').json()['valid'])
+
+
+if __name__=='__main__': unittest.main()
